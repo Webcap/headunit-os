@@ -13,6 +13,12 @@ class VehicleScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final vehicle = Provider.of<VehicleProvider>(context);
+    final double batteryVolts = vehicle.status.batteryVoltage;
+    final bool isLowVoltage = batteryVolts < 11.9 && batteryVolts > 0;
+    final bool isCriticalVoltage = batteryVolts < 10.8;
+    final Color batteryColor = isCriticalVoltage
+        ? AutomotiveColors.redAccent
+        : (isLowVoltage ? AutomotiveColors.orangeAccent : AutomotiveColors.electricCyan);
 
     return Scaffold(
       backgroundColor: Colors.transparent,
@@ -175,10 +181,15 @@ class VehicleScreen extends StatelessWidget {
                           color: AutomotiveColors.nativeGreen,
                         ),
                         _buildVehicleTile(
-                          icon: Icons.battery_charging_full_rounded,
-                          title: "BATTERY",
+                          icon: isCriticalVoltage
+                              ? Icons.battery_alert_rounded
+                              : (isLowVoltage ? Icons.battery_saver_rounded : Icons.battery_charging_full_rounded),
+                          title: isCriticalVoltage
+                              ? "BATTERY (CRITICAL)"
+                              : (isLowVoltage ? "BATTERY (LOW)" : "BATTERY (12V)"),
                           value: "${vehicle.status.batteryVoltage} V",
-                          color: AutomotiveColors.electricCyan,
+                          color: batteryColor,
+                          isWarning: isLowVoltage || isCriticalVoltage,
                         ),
                       ],
                     ),
@@ -197,6 +208,7 @@ class VehicleScreen extends StatelessWidget {
     required String title,
     required String value,
     required Color color,
+    bool isWarning = false,
   }) {
     return Row(
       children: [
@@ -205,20 +217,35 @@ class VehicleScreen extends StatelessWidget {
         Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              title,
-              style: GoogleFonts.jetBrainsMono(
-                fontSize: 10,
-                color: AutomotiveColors.textMuted,
-                fontWeight: FontWeight.bold,
-              ),
+            Row(
+              children: [
+                Text(
+                  title,
+                  style: GoogleFonts.jetBrainsMono(
+                    fontSize: 10,
+                    color: isWarning ? color : AutomotiveColors.textMuted,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                if (isWarning) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: color,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ],
+              ],
             ),
             Text(
               value,
               style: GoogleFonts.spaceGrotesk(
                 fontSize: 15,
                 fontWeight: FontWeight.bold,
-                color: AutomotiveColors.textPrimary,
+                color: isWarning ? color : AutomotiveColors.textPrimary,
               ),
             ),
           ],

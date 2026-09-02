@@ -11,6 +11,8 @@ import '../providers/vehicle_provider.dart';
 import '../providers/keyboard_provider.dart';
 import '../providers/time_date_provider.dart';
 import '../models/projection_state.dart';
+import '../providers/notification_provider.dart';
+import '../widgets/dashboard_notifications_widget.dart';
 
 class DashboardScreen extends StatefulWidget {
   final VoidCallback onOpenProjection;
@@ -250,6 +252,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                     onTap: widget.onOpenProjection,
                                   ),
                                 ],
+                              ),
+                              const SizedBox(height: 16),
+                              const Divider(color: AutomotiveColors.strokeSoft),
+                              const SizedBox(height: 12),
+                              // Live System & Vehicle Notifications Feed
+                              Consumer<VehicleProvider>(
+                                builder: (context, vehicle, child) {
+                                  // Keep notification provider in sync with real vehicle battery status
+                                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                                    if (mounted) {
+                                      context.read<NotificationProvider>().updateBatteryVoltageAlert(
+                                        vehicle.status.batteryVoltage,
+                                      );
+                                    }
+                                  });
+                                  return const DashboardNotificationsWidget();
+                                },
                               ),
                             ],
                           ),

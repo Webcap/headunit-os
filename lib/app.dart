@@ -13,6 +13,7 @@ import 'providers/fm_transmitter_provider.dart';
 import 'providers/display_provider.dart';
 import 'providers/keyboard_provider.dart';
 import 'providers/time_date_provider.dart';
+import 'providers/notification_provider.dart';
 import 'widgets/virtual_keyboard.dart';
 import 'screens/splash_screen.dart';
 import 'screens/main_navigation_screen.dart';
@@ -32,6 +33,7 @@ class RpiHeadunitApp extends StatelessWidget {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => VehicleProvider()),
+        ChangeNotifierProvider(create: (_) => NotificationProvider()),
         ChangeNotifierProvider(create: (_) => MediaProvider()),
         // Not lazy: ProjectionProvider must be constructed at startup so its
         // USB hotplug listener (see UsbHotplugService) is active before the
@@ -39,13 +41,32 @@ class RpiHeadunitApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => ProjectionProvider(), lazy: false),
         ChangeNotifierProvider(create: (_) => WifiProvider()),
         ChangeNotifierProvider(
-          create: (context) => UpdateProvider(context.read<WifiProvider>()),
+          create: (context) {
+            final up = UpdateProvider(context.read<WifiProvider>());
+            final notif = context.read<NotificationProvider>();
+            up.addListener(() {
+              if (up.isUpdateAvailable && up.remoteVersion != null) {
+                notif.notifyUpdateAvailable(up.remoteVersion!);
+              }
+            });
+            return up;
+          },
           lazy: false,
         ),
         ChangeNotifierProvider(
           create: (context) {
             final bt = BluetoothProvider();
             final media = context.read<MediaProvider>();
+            final notif = context.read<NotificationProvider>();
+
+            // Wire real Bluetooth connection status → NotificationProvider
+            bt.onDeviceConnected = (deviceName) {
+              notif.notifyBluetoothConnected(deviceName);
+            };
+            bt.onDeviceDisconnected = () {
+              media.clearMedia();
+              notif.notifyBluetoothDisconnected();
+            };
 
             // Wire AVRCP track updates → MediaProvider so the Media tab shows live song info.
             bt.onTrackUpdate = (title, artist, album, coverUrl, duration, isPlaying) {
@@ -59,9 +80,6 @@ class RpiHeadunitApp extends StatelessWidget {
                 source: 'Bluetooth Audio',
                 audioMode: AudioSourceMode.bluetooth,
               );
-            };
-            bt.onDeviceDisconnected = () {
-              media.clearMedia();
             };
 
             // Wire UI media controls → Bluetooth AVRCP commands.

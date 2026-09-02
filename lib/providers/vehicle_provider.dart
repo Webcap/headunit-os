@@ -125,6 +125,11 @@ class VehicleProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void updateBatteryVoltage(double voltage) {
+    _status = _status.copyWith(batteryVoltage: voltage);
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _liveTelemetryTimer?.cancel();

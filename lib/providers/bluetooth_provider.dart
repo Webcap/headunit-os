@@ -42,6 +42,7 @@ class BluetoothProvider extends ChangeNotifier {
   /// Callback to notify MediaProvider of live AVRCP track updates.
   /// Set this from the app root after both providers are initialized.
   void Function(String title, String artist, String album, String coverUrl, Duration duration, bool isPlaying)? onTrackUpdate;
+  void Function(String deviceName)? onDeviceConnected;
   void Function()? onDeviceDisconnected;
 
   Timer? _pollingTimer;
@@ -98,6 +99,9 @@ class BluetoothProvider extends ChangeNotifier {
             (d) => d.macAddress.toUpperCase() == connectedMac.toUpperCase(),
             orElse: () => BluetoothDevice(name: '', macAddress: connectedMac, isConnected: true, type: BluetoothDeviceType.unknown),
           );
+
+          final deviceDisplayName = dev.name.isNotEmpty ? dev.name : connectedMac;
+          onDeviceConnected?.call(deviceDisplayName);
 
           if (dev.type != BluetoothDeviceType.audio && !dev.name.toLowerCase().contains('jbl') && !dev.name.toLowerCase().contains('speaker')) {
             _avrcp.startPolling(connectedMac);

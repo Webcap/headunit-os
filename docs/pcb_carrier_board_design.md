@@ -137,3 +137,4 @@ Replaces the CarPiHAT/StromPi/Mausberry HAT function, now onboard. Same comparat
   - Since this is now a standalone/portable unit rather than a dash-mounted one (no double-DIN assumption), the existing "mechanical/enclosure check" open item applies to a handheld/portable enclosure instead — connector placement (USB-C, USB-A, AUX/mic jacks, SMA antenna) should be re-verified against real enclosure dimensions once one is chosen.
 
 See the companion BOM: `docs/pcb_carrier_board_bom.xlsx`.
+See the Power Management & Simulation Technical Manual: [power_management_and_simulation_guide.md](file:///c:/Users/cnieves.wmg/Desktop/Projects/headunit-os/docs/power_management_and_simulation_guide.md).
