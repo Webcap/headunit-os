@@ -46,3 +46,4 @@ app.*.map.json
 /rpi_headunit
 /hardware
 scripts/remote_exec.py
+connect.txt
