@@ -44,6 +44,7 @@ is unchanged and still Raspberry-Pi-specific.
 - Hardware side of this revision: `docs/pcb_carrier_board_design.md` §2.1/§2.3, §3 (open items)
 - BOM: `docs/pcb_carrier_board_bom.xlsx`
 - Full handoff record: `docs/headunit_os_handoff.docx` §4.4, §5
+- Device identity plan: `docs/device_identity_plan.md`
 
 ---
 
@@ -62,3 +63,39 @@ Tracked for the Radxa CM3S Compute Module production carrier boards:
 - [ ] **U.FL Dual-Band Antenna Routing**:
       Ensure production harness connects external dual-band antennas to the CM3S U.FL connector for robust in-dash Wi-Fi Direct and Bluetooth 5.0 range.
 
+
+## Device Identity (Serial Number / Model Number) — Portal
+
+Tracked for giving each Portal unit (the headunit device this repo builds) a stable, unique
+identity: a Model Number that identifies the product + hardware variant, and a Serial Number
+unique per physical unit, plus reading the device MAC address. Full design:
+`docs/device_identity_plan.md`. ("Portal" is the product name of this device — not a backend;
+HUOS is meant to run across a small product line, with a Bluetooth speaker planned next.)
+
+- [x] Create `lib/services/device_identity_service.dart` (`DeviceIdentityService`) returning
+      `DeviceIdentityData { serialNumber, modelNumber, macAddress }`, following the existing
+      `SystemInfoService` pattern.
+- [x] **Serial Number**: layered resolution — (1) factory-provisioned `/etc/headunit/serial`
+      if present, (2) SoC hardware serial (`/proc/cpuinfo` on RPi; device-tree
+      `serial-number` on Rockchip RK3566 — confirm actual path once real Radxa CM3S hardware
+      is available), (3) generate a UUID on first run and persist it to
+      `~/.config/headunit-os/device_identity.json` — kept **separate** from `settings.json` so
+      a "reset settings" action in the app doesn't silently mint a new serial.
+- [x] **Model Number**: `<PRODUCT>-<HW-VARIANT>` code — **naming confirmed 2026-09-04**:
+      `PORTAL-CB-RB` for Carrier Board Rev B production, `PORTAL-RPI-DEV` for the RPi dev
+      track, `PORTAL-SIM` for desktop simulator builds. Add a single build-time `PRODUCT_NAME`
+      define (default `"Portal"`) so the scheme extends to the next HUOS product (Bluetooth
+      speaker) without a redesign. Prefer a build-time `--dart-define=HUOS_MODEL_NUMBER=...`
+      override (set from `scripts/install_huos.sh` at flash time) over runtime auto-detection.
+- [x] **MAC Address**: read `/sys/class/net/<iface>/address` on Linux (not `dart:io`
+      `NetworkInterface`, which doesn't expose hardware address there); prefer `wlan0`, skip
+      `lo`/virtual interfaces, fall back to "Not Available" if no interface is up.
+- [x] Add three rows ("Serial Number", "Model Number", "MAC Address") to the existing
+      "System & Hardware Diagnostics" dialog in `lib/screens/settings_screen.dart`
+      (`_showSystemInfoDialog()`, ~line 174) — keep the existing "Hardware Model" descriptive
+      string row as-is, alongside the new formal Model Number.
+- [x] Add `test/device_identity_service_test.dart` (mirror `test/system_info_service_test.dart`)
+      asserting all three fields are non-empty and the serial is stable across repeated calls.
+- [ ] (Phase 2, later) Add a provisioning step to `scripts/install_huos.sh` that writes
+      `/etc/headunit/serial` + `/etc/headunit/model` at manufacturing/flash time from a
+      manufacturing record (QR/barcode or CSV — TBD, see open question in the plan doc).

@@ -9,6 +9,7 @@ import '../providers/fm_transmitter_provider.dart';
 import '../providers/display_provider.dart';
 import '../providers/keyboard_provider.dart';
 import '../services/system_info_service.dart';
+import '../services/device_identity_service.dart';
 import '../models/wifi_network.dart';
 import '../models/bluetooth_device.dart';
 import '../providers/update_provider.dart';
@@ -191,8 +192,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
           ),
-          content: FutureBuilder<SystemInfoData>(
-            future: SystemInfoService.getRealSystemInfo(),
+          content: FutureBuilder<List<dynamic>>(
+            future: Future.wait([
+              SystemInfoService.getRealSystemInfo(),
+              DeviceIdentityService.getDeviceIdentity(),
+            ]),
             builder: (context, snapshot) {
               if (!snapshot.hasData) {
                 return const Padding(
@@ -200,7 +204,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Center(child: CircularProgressIndicator(color: AutomotiveColors.electricCyan)),
                 );
               }
-              final sys = snapshot.data!;
+              final sys = snapshot.data![0] as SystemInfoData;
+              final identity = snapshot.data![1] as DeviceIdentityData;
               final wifi = context.watch<WifiProvider>();
 
               return SingleChildScrollView(
@@ -209,7 +214,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _buildSystemSpecRow("OS Version", sys.osVersion),
+                    _buildSystemSpecRow("Model Number", identity.modelNumber),
+                    _buildSystemSpecRow("Serial Number", identity.serialNumber),
                     _buildSystemSpecRow("Hardware Model", sys.hardwareModel),
+                    _buildSystemSpecRow("MAC Address", identity.macAddress),
                     _buildSystemSpecRow("Operating System / Kernel", sys.kernelVersion),
                     _buildSystemSpecRow("CPU & Processors", sys.cpuArchitecture),
                     _buildSystemSpecRow("System Memory", sys.totalRam),
