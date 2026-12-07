@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// HeadUnit OS Brand Identity Color Tokens
 /// Derived from HeadUnitOS_Brand_Identity.html

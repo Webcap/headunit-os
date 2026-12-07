@@ -42,9 +42,23 @@ class BluetoothService {
     try {
       await Process.run('rfkill', ['unblock', 'bluetooth']);
       await Process.run('bluetoothctl', ['power', 'on']);
-      await Process.run('bluetoothctl', ['system-alias', 'HeadUnit OS']);
+      await Process.run('bluetoothctl', ['system-alias', 'HeadUnit-OS']);
       await Process.run('bluetoothctl', ['discoverable', 'on']);
       await Process.run('bluetoothctl', ['pairable', 'on']);
+
+      // If aa-wireless-handoff.service (or aa_wireless_handoff.py) is active,
+      // it already owns the BlueZ D-Bus DisplayYesNo pairing/authorization
+      // agent — do NOT start a competing bluetoothctl default-agent, which
+      // would steal AuthorizeService/RequestConfirmation callbacks from AA.
+      final handoffSvc = await Process.run(
+          'systemctl', ['is-active', '--quiet', 'aa-wireless-handoff.service']);
+      final handoffProc = await Process.run('pgrep', ['-f', 'aa_wireless_handoff.py']);
+      if (handoffSvc.exitCode == 0 || handoffProc.exitCode == 0) {
+        if (kDebugMode) {
+          print('[BluetoothService] Skipping bluetoothctl agent — aa_wireless_handoff D-Bus agent is active.');
+        }
+        return true;
+      }
 
       // Launch persistent interactive bluetoothctl with DisplayYesNo agent.
       // We listen to stdout and auto-respond 'yes' to any passkey confirmation

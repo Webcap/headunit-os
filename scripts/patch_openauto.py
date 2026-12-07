@@ -149,7 +149,7 @@ def patch_openauto(openauto_dir):
     if "#include <boost/asio/ip/tcp.hpp>" not in content:
         content = content.replace(
             "#include <f1x/aasdk/TCP/TCPWrapper.hpp>",
-            "#include <f1x/aasdk/TCP/TCPWrapper.hpp>\n#include <boost/asio/ip/tcp.hpp>",
+            "#include <f1x/aasdk/TCP/TCPWrapper.hpp>\n#include <boost/asio/ip/tcp.hpp>\n#include <functional>",
             1
         )
 
@@ -181,22 +181,49 @@ def patch_openauto(openauto_dir):
     // TCPWrapper only supports outbound asyncConnect (that's what the block above
     // uses, for dialing INTO an external wireless dongle on port 5277 — a
     // different architecture), so a raw boost::asio acceptor is used directly.
+    //
+    // Guarded with try/catch + SO_REUSEADDR so a bind conflict on port 50001 can
+    // never crash autoapp and take down wired USB Android Auto, and re-arms
+    // async_accept so subsequent reconnects work cleanly.
     static const unsigned short WIRELESS_LISTEN_PORT = 50001;
-    auto wirelessAcceptor = std::make_shared<boost::asio::ip::tcp::acceptor>(
-        ioService, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), WIRELESS_LISTEN_PORT));
-    auto wirelessSocket = std::make_shared<boost::asio::ip::tcp::socket>(ioService);
-    OPENAUTO_LOG(info) << "[autoapp] Listening for wireless Android Auto on port " << WIRELESS_LISTEN_PORT;
-    wirelessAcceptor->async_accept(*wirelessSocket, [&app, wirelessAcceptor, wirelessSocket](const boost::system::error_code& ec) {
-        if(!ec)
-        {
-            OPENAUTO_LOG(info) << "[autoapp] Wireless phone connected from " << wirelessSocket->remote_endpoint().address().to_string();
-            app->start(std::move(wirelessSocket));
-        }
-        else
-        {
-            OPENAUTO_LOG(error) << "[autoapp] Wireless accept failed: " << ec.message();
-        }
-    });
+    std::shared_ptr<boost::asio::ip::tcp::acceptor> wirelessAcceptor;
+    try
+    {
+        wirelessAcceptor = std::make_shared<boost::asio::ip::tcp::acceptor>(ioService);
+        boost::asio::ip::tcp::endpoint listenEp(boost::asio::ip::tcp::v4(), WIRELESS_LISTEN_PORT);
+        wirelessAcceptor->open(listenEp.protocol());
+        wirelessAcceptor->set_option(boost::asio::socket_base::reuse_address(true));
+        wirelessAcceptor->bind(listenEp);
+        wirelessAcceptor->listen();
+        OPENAUTO_LOG(info) << "[autoapp] Listening for wireless Android Auto on port " << WIRELESS_LISTEN_PORT;
+
+        auto startWirelessAccept = std::make_shared<std::function<void()>>();
+        *startWirelessAccept = [&app, &ioService, wirelessAcceptor, startWirelessAccept]() {
+            auto wirelessSocket = std::make_shared<boost::asio::ip::tcp::socket>(ioService);
+            wirelessAcceptor->async_accept(*wirelessSocket, [&app, wirelessAcceptor, wirelessSocket, startWirelessAccept](const boost::system::error_code& ec) {
+                if(!ec)
+                {
+                    boost::system::error_code epEc;
+                    auto remoteEp = wirelessSocket->remote_endpoint(epEc);
+                    OPENAUTO_LOG(info) << "[autoapp] Wireless phone connected from "
+                                       << (epEc ? std::string("unknown") : remoteEp.address().to_string());
+                    app->start(std::move(wirelessSocket));
+                }
+                else if(ec != boost::asio::error::operation_aborted)
+                {
+                    OPENAUTO_LOG(error) << "[autoapp] Wireless accept failed: " << ec.message();
+                    (*startWirelessAccept)();
+                }
+            });
+        };
+        (*startWirelessAccept)();
+    }
+    catch(const std::exception& e)
+    {
+        OPENAUTO_LOG(error) << "[autoapp] Failed to start wireless TCP listener on port "
+                            << WIRELESS_LISTEN_PORT << ": " << e.what()
+                            << " (continuing with wired USB mode)";
+    }
 
     app->waitForUSBDevice();"""
     if old_start in content:

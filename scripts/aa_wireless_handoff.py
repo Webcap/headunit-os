@@ -138,11 +138,15 @@ def encode_wifi_version_request(major=1, minor=1):
     return _pb_uint(1, major) + _pb_uint(2, minor)
 
 
+def encode_wifi_version_response(major=1, minor=1, status=0):
+    return _pb_uint(1, major) + _pb_uint(2, minor) + _pb_uint(3, status)
+
+
 def encode_wifi_info_response(ssid, psk, bssid):
     return (
         _pb_string(1, ssid)
         + _pb_string(2, psk)
-        + _pb_string(3, bssid)
+        + _pb_string(3, bssid.upper())
         + _pb_uint(4, SECURITY_WPA2_PERSONAL)
         + _pb_uint(5, ACCESS_POINT_STATIC)
     )
@@ -232,22 +236,85 @@ def _find_wireless_iface():
 
 def detect_bssid(explicit):
     if explicit:
-        return explicit
+        return explicit.upper()
     # The hotspot AP's MAC — for nmcli AP-mode hotspots this is the wireless
-    # interface's own hardware address.
+    # interface's own hardware address. Android expects uppercase colon-separated MAC.
     iface = _find_wireless_iface()
     if iface:
         try:
             with open(f"/sys/class/net/{iface}/address") as f:
-                return f.read().strip()
+                return f.read().strip().upper()
         except OSError:
             pass
     return "00:00:00:00:00:00"
 
 
+def ensure_hotspot_active(ssid, psk):
+    """Ensure the AP-mode Wi-Fi hotspot is active BEFORE we read its IP and
+    send WifiStartRequest. Otherwise, if a phone auto-connected over Bluetooth
+    before the wizard ran, detect_hotspot_ip() could read a home LAN IP instead
+    of the hotspot IP."""
+    try:
+        active = subprocess.run(
+            ["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.splitlines()
+        if ssid in [line.strip() for line in active]:
+            return True
+
+        emit(f"HOTSPOT_STARTING ssid={ssid}")
+        exists = subprocess.run(
+            ["nmcli", "connection", "show", ssid],
+            capture_output=True, text=True, timeout=5,
+        )
+        if exists.returncode != 0:
+            subprocess.run(
+                [
+                    "sudo", "/usr/bin/nmcli", "connection", "add",
+                    "type", "wifi", "con-name", ssid, "ssid", ssid,
+                    "mode", "ap",
+                    "802-11-wireless.band", "a",
+                    "802-11-wireless.channel", "36",
+                    "ipv4.addresses", "192.168.50.1/24",
+                    "ipv4.method", "shared",
+                    "wifi-sec.key-mgmt", "wpa-psk",
+                    "wifi-sec.psk", psk,
+                    "autoconnect", "no",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+
+        up = subprocess.run(
+            ["sudo", "/usr/bin/nmcli", "connection", "up", ssid],
+            capture_output=True, text=True, timeout=15,
+        )
+        if up.returncode != 0:
+            # Adapter may not support 5 GHz AP mode — clear band/channel and retry
+            subprocess.run(
+                [
+                    "sudo", "/usr/bin/nmcli", "connection", "modify", ssid,
+                    "802-11-wireless.band", "",
+                    "802-11-wireless.channel", "",
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            up = subprocess.run(
+                ["sudo", "/usr/bin/nmcli", "connection", "up", ssid],
+                capture_output=True, text=True, timeout=15,
+            )
+        if up.returncode == 0:
+            time.sleep(0.5)  # Give NetworkManager a moment to assign IPv4 address
+            emit(f"HOTSPOT_ACTIVE ssid={ssid}")
+            return True
+        emit(f"WARN hotspot start failed: {up.stderr.strip()}")
+    except Exception as exc:
+        emit(f"WARN hotspot check/start error: {exc}")
+    return False
+
+
 def detect_hotspot_ip(explicit):
     """Live IP of the hotspot AP interface. Read from the interface itself
-    right before use. Falls back to explicit --ip or standard 10.42.0.1."""
+    right before use. Falls back to explicit --ip or 192.168.50.1."""
     iface = _find_wireless_iface()
     if iface:
         try:
@@ -266,17 +333,15 @@ def detect_hotspot_ip(explicit):
 
 
 def start_openauto_projection():
-    # autoapp now listens as a TCP *server* on port 50001 for the phone to
-    # dial in (see patch_openauto.py) — it doesn't need to know the phone's
-    # IP ahead of time, just to be up and listening before the phone tries.
-    # openauto.service is Restart=no / started on-demand (it takes over the
-    # display from the kiosk), so it must be (re)started here. Called as
-    # soon as the phone has the Wi-Fi credentials — not after
-    # WIFI_CONNECT_STATUS — to give autoapp the most possible lead time to
-    # boot and bind its listener before the phone finishes Wi-Fi association
-    # and tries to connect.
+    # autoapp listens as a TCP server on port 50001 for the phone to dial in
+    # (see patch_openauto.py). Use --no-block and start_new_session=True so
+    # this call never blocks the RFCOMM loop and completes even if this daemon
+    # is running outside aa-wireless-handoff.service.
     try:
-        subprocess.Popen(["sudo", "systemctl", "restart", "openauto.service"])
+        subprocess.Popen(
+            ["sudo", "/usr/bin/systemctl", "--no-block", "restart", "openauto.service"],
+            start_new_session=True,
+        )
         emit("OPENAUTO_PROJECTION_STARTED")
     except Exception as exc:
         emit(f"WARN openauto start: {exc}")
@@ -284,32 +349,22 @@ def start_openauto_projection():
 
 def handle_connection(fd, config, device_path):
     credentials_sent = False
+    openauto_started = False
     try:
         reader = RawReader(fd)
 
-        # Optional version handshake — some real head units send this before
-        # WifiStartRequest. Not confirmed required for every phone, so we
-        # bound the wait and proceed regardless rather than risk hanging on
-        # a phone that doesn't expect it.
-        write_frame(fd, MSG_WIFI_VERSION_REQUEST, encode_wifi_version_request())
-        emit("WIFI_VERSION_REQUEST_SENT")
-        if reader.data_ready_within(VERSION_RESPONSE_WAIT_S):
-            msg_id, payload = read_frame(reader)
-            if msg_id is None:
-                emit("PHONE_DISCONNECTED")
-                return
-            if msg_id == MSG_WIFI_VERSION_RESPONSE:
-                emit(f"WIFI_VERSION_RESPONSE len={len(payload)}")
-            else:
-                emit(f"UNEXPECTED_AFTER_VERSION_REQUEST id={msg_id} len={len(payload)}")
-        else:
-            emit("WIFI_VERSION_RESPONSE_TIMEOUT proceeding without it")
+        # Make sure the AP hotspot is actually up before we advertise its IP
+        # in WifiStartRequest.
+        ensure_hotspot_active(config.ssid, config.psk)
 
         ip_address = detect_hotspot_ip(config.ip)
         if not ip_address:
             emit("ERROR could not determine hotspot IP (interface down and no --ip fallback given)")
             return
 
+        # Stage 1 (per aa-proxy-rs): send WifiStartRequest immediately so the
+        # phone replies with WifiInfoRequest (without blocking/dropping frames
+        # on an optional WifiVersionRequest wait).
         write_frame(fd, MSG_WIFI_START_REQUEST,
                     encode_wifi_start_request(ip_address, config.port))
         emit(f"WIFI_START_SENT ip={ip_address} port={config.port}")
@@ -323,17 +378,30 @@ def handle_connection(fd, config, device_path):
                     emit("PHONE_DISCONNECTED")
                 return
 
-            if msg_id == MSG_WIFI_INFO_REQUEST:
+            if msg_id == MSG_WIFI_VERSION_REQUEST:
+                write_frame(fd, MSG_WIFI_VERSION_RESPONSE, encode_wifi_version_response())
+                emit(f"WIFI_VERSION_REQUEST_REPLIED len={len(payload)}")
+            elif msg_id == MSG_WIFI_VERSION_RESPONSE:
+                emit(f"WIFI_VERSION_RESPONSE len={len(payload)}")
+            elif msg_id == MSG_WIFI_INFO_REQUEST:
                 bssid = detect_bssid(config.bssid)
                 write_frame(fd, MSG_WIFI_INFO_RESPONSE,
                             encode_wifi_info_response(config.ssid, config.psk, bssid))
                 credentials_sent = True
                 emit(f"CREDENTIALS_SENT ssid={config.ssid} bssid={bssid}")
-                start_openauto_projection()
+                if not openauto_started:
+                    openauto_started = True
+                    # Brief pause so the RFCOMM frame flushes to the phone
+                    # before systemd switches display to openauto.service.
+                    time.sleep(0.15)
+                    start_openauto_projection()
             elif msg_id == MSG_WIFI_START_RESPONSE:
-                 emit("WIFI_START_RESPONSE")
+                emit("WIFI_START_RESPONSE")
             elif msg_id == MSG_WIFI_CONNECT_STATUS:
-                 emit(f"WIFI_CONNECT_STATUS len={len(payload)}")
+                emit(f"WIFI_CONNECT_STATUS len={len(payload)}")
+                if not openauto_started:
+                    openauto_started = True
+                    start_openauto_projection()
             elif msg_id == MSG_WIFI_PING_REQUEST:
                 write_frame(fd, MSG_WIFI_PING_RESPONSE, b"")
                 emit("PING_REPLIED")
@@ -349,6 +417,7 @@ def handle_connection(fd, config, device_path):
     finally:
         with _lock:
             _active_devices.discard(device_path)
+            _attempting_devices.discard(device_path)
         try:
             os.close(fd)
         except OSError:
@@ -369,9 +438,10 @@ def _on_connect_err(device_path, uuid, err):
     else:
         emit(f"CONNECT_PROFILE_FAILED {device_path} uuid={uuid} error={name}: {err}")
 
-def _try_connect_profiles(device_path, candidates, attempt=1):
+def _try_connect_profiles(device_path, candidates, attempt=1, is_final=False):
     with _lock:
         if device_path in _active_devices:
+            _attempting_devices.discard(device_path)
             return False
 
     try:
@@ -386,6 +456,10 @@ def _try_connect_profiles(device_path, candidates, attempt=1):
             )
     except Exception as exc:
         emit(f"ERROR initiating ConnectProfile: {exc}")
+    finally:
+        if is_final:
+            with _lock:
+                _attempting_devices.discard(device_path)
 
     return False  # GLib timeout doesn't repeat automatically
 
@@ -394,24 +468,33 @@ def start_connect_loop(device_path):
     with _lock:
         if device_path in _active_devices or device_path in _attempting_devices:
             return
-        _attempting_devices.add(device_path)
 
     def _schedule():
+        with _lock:
+            if device_path in _active_devices or device_path in _attempting_devices:
+                return False
+
         try:
             props = dbus.Interface(_bus.get_object("org.bluez", device_path),
                                    "org.freedesktop.DBus.Properties")
             advertised = {str(u).lower() for u in props.Get("org.bluez.Device1", "UUIDs")}
         except Exception:
             advertised = set()
-        
+
         candidates = [u for u in AA_UUID_CANDIDATES if u in advertised]
         if candidates:
+            with _lock:
+                _attempting_devices.add(device_path)
             emit(f"PHONE_SEEN_HOSTING {device_path} candidates={','.join(candidates)}")
             # Trigger async ConnectProfile on the GLib event loop after a short 1s delay for SDP settling
-            GLib.timeout_add(1000, lambda: _try_connect_profiles(device_path, candidates, attempt=1))
-            GLib.timeout_add(3500, lambda: _try_connect_profiles(device_path, candidates, attempt=2))
+            GLib.timeout_add(1000, lambda: _try_connect_profiles(device_path, candidates, attempt=1, is_final=False))
+            GLib.timeout_add(3500, lambda: _try_connect_profiles(device_path, candidates, attempt=2, is_final=True))
         else:
+            # Do NOT add to _attempting_devices here: Connected=True often arrives
+            # before ServicesResolved=True populates UUIDs, so we must allow the
+            # subsequent ServicesResolved signal to re-check candidates.
             emit(f"PHONE_CLIENT_CONNECTED {device_path} (Awaiting phone inbound connection to Channel 22)")
+        return False
 
     GLib.idle_add(_schedule)
 
@@ -422,7 +505,12 @@ def on_properties_changed(interface, changed, invalidated, path=None):
         emit(f"PROPS_CHANGED_RX interface={interface} path={path} keys={list(changed.keys())}")
         if interface != "org.bluez.Device1" or path is None:
             return
-        
+
+        if "Connected" in changed and not bool(changed["Connected"]):
+            with _lock:
+                _attempting_devices.discard(str(path))
+            return
+
         if bool(changed.get("Connected", False)) or bool(changed.get("Paired", False)):
             set_device_trusted(str(path))
 
@@ -636,6 +724,7 @@ def main():
             _profile_objects.append(profile_obj)
             profile_opts = {
                 "Name": "Android Auto Wireless" if uuid == AA_WIRELESS_UUID else "Serial Port",
+                "Role": "server",
                 "RequireAuthentication": dbus.Boolean(False),
                 "RequireAuthorization": dbus.Boolean(False),
                 "Channel": dbus.UInt16(channel_num),

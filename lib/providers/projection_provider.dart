@@ -13,7 +13,31 @@ class ProjectionProvider extends ChangeNotifier {
   StreamSubscription<AAConnectionEvent>? _aaEventSub;
   StreamSubscription<UsbHotplugEvent>? _usbHotplugSub;
   Timer? _usbPollTimer;
+  DateTime? _wiredLaunchTime;
   bool _isUsbConnected = false;
+
+  static const Set<String> _knownPhoneVendorIds = {
+    '18d1', // Google (Pixel / Nexus / AOAP)
+    '04e8', // Samsung
+    '22b8', // Motorola
+    '0bb4', // HTC
+    '2717', // Xiaomi / Redmi / POCO
+    '1004', // LG
+    '05c6', // Qualcomm
+    '05ac', // Apple iPhone / CarPlay dongles
+    '2a70', // OnePlus
+    '22d9', // OPPO / Realme
+    '2d95', // Vivo
+    '0fce', // Sony
+    '12d1', // Huawei / Honor
+    '0b05', // ASUS
+    '0421', // Nokia / HMD
+    '2e04', // Nothing
+    '0e8d', // MediaTek
+    '17ef', // Lenovo
+    '19d2', // ZTE
+    '2b4c', // Fairphone
+  };
 
   bool get isUsbConnected => _isUsbConnected;
 
@@ -44,17 +68,8 @@ class ProjectionProvider extends ChangeNotifier {
         for (final entity in entities) {
           final vendorFile = File('${entity.path}/idVendor');
           if (await vendorFile.exists()) {
-            final vendor = (await vendorFile.readAsString()).trim();
-            // Vendor IDs for mobile devices & AA/CarPlay accessories:
-            // 18d1 = Google (Pixel/Nexus/AOAP)
-            // 04e8 = Samsung
-            // 22b8 = Motorola
-            // 0bb4 = HTC
-            // 2717 = Xiaomi
-            // 1004 = LG
-            // 05c6 = Qualcomm
-            // 05ac = Apple iPhone / CarPlay dongles
-            if (const ['18d1', '04e8', '22b8', '0bb4', '2717', '1004', '05c6', '05ac'].contains(vendor)) {
+            final vendor = (await vendorFile.readAsString()).trim().toLowerCase();
+            if (_knownPhoneVendorIds.contains(vendor)) {
               foundPhone = true;
               break;
             }
@@ -180,45 +195,67 @@ class ProjectionProvider extends ChangeNotifier {
   /// idle state — never interrupts an already-active wireless/CarPlay
   /// session just because some unrelated USB device was attached.
   void _onUsbHotplugEvent(UsbHotplugEvent event) {
-    _isUsbConnected = event.attached;
-    notifyListeners();
+    final normalizedVendor = event.vendorId.trim().toLowerCase();
+    final isPhoneVendor = _knownPhoneVendorIds.contains(normalizedVendor);
 
     if (event.attached) {
+      if (!isPhoneVendor) return;
+      _isUsbConnected = true;
+      notifyListeners();
+
       if (_state.mode != ProjectionMode.disconnected) return;
 
+      _wiredLaunchTime = DateTime.now();
       _state = _state.copyWith(
         mode: ProjectionMode.androidAuto,
         connectionType: ConnectionType.wired,
-        connectionStep: AAConnectionStep.streaming,
+        connectionStep: AAConnectionStep.channelDiscovery,
         isConnected: true,
-        isStreaming: true,
+        isStreaming: false,
         deviceName: 'Android Device',
       );
       notifyListeners();
 
       if (kDebugMode) {
-        print('[ProjectionProvider] USB hotplug attach -> entering wired Android Auto mode');
+        print('[ProjectionProvider] USB hotplug attach ($normalizedVendor) -> launching wired Android Auto');
       }
 
       launchWiredAndroidAuto();
-    } else if (_state.connectionType == ConnectionType.wired) {
-      switchMode(ProjectionMode.disconnected);
+    } else {
+      // A phone switching from MTP/charging into AOAP accessory mode
+      // (18d1:2d00 / 2d01) triggers a transient USB remove + add burst.
+      // Ignore removals during the handover window so we don't abort AOAP.
+      final withinAoapWindow = _wiredLaunchTime != null &&
+          DateTime.now().difference(_wiredLaunchTime!) < const Duration(seconds: 10);
+      if (withinAoapWindow) return;
+
+      checkInitialUsbState();
+      if (_state.connectionType == ConnectionType.wired) {
+        switchMode(ProjectionMode.disconnected);
+      }
     }
   }
 
   /// Hands the display over to openauto for a wired Android Auto session.
   Future<void> launchWiredAndroidAuto() async {
     if (!Platform.isLinux) return;
+    _wiredLaunchTime = DateTime.now();
     await AudioRoutingService().applyAudioRouting(AudioRoutingService().currentTarget);
     if (kDebugMode) {
       print('[ProjectionProvider] Handing display over to openauto for full-screen Android Auto…');
     }
     final result = await Process.run(
-        'sudo', ['systemctl', 'start', 'openauto.service']);
+        'sudo', ['/usr/bin/systemctl', '--no-block', 'start', 'openauto.service']);
     if (result.exitCode != 0) {
       if (kDebugMode) {
         print('[ProjectionProvider] Display handover failed (${result.exitCode}): ${result.stderr}');
       }
+      _state = _state.copyWith(
+        connectionStep: AAConnectionStep.error,
+        isConnected: false,
+        isStreaming: false,
+      );
+      notifyListeners();
     }
   }
 
@@ -231,6 +268,10 @@ class ProjectionProvider extends ChangeNotifier {
         return;
       }
       AndroidAutoEngine().stopSession();
+      if (Platform.isLinux && _state.connectionType == ConnectionType.wired) {
+        Process.run('sudo', ['/usr/bin/systemctl', 'stop', 'openauto.service'])
+            .catchError((_) => ProcessResult(0, 1, '', ''));
+      }
       _state = _state.copyWith(
         mode: ProjectionMode.disconnected,
         isConnected: false,
@@ -249,12 +290,15 @@ class ProjectionProvider extends ChangeNotifier {
         activeApp: "CarPlay Stream",
       );
     } else if (mode == ProjectionMode.androidAuto) {
+      final isWindowsSim = Platform.isWindows;
       _state = _state.copyWith(
         mode: ProjectionMode.androidAuto,
         connectionType: ConnectionType.wired,
-        connectionStep: AAConnectionStep.streaming,
+        connectionStep: isWindowsSim
+            ? AAConnectionStep.streaming
+            : AAConnectionStep.channelDiscovery,
         isConnected: true,
-        isStreaming: true,
+        isStreaming: isWindowsSim,
         deviceName: "Android Auto",
       );
       launchWiredAndroidAuto();

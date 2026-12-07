@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Stub implementation used on non-Linux platforms (Windows, macOS).
 /// Returns an empty SizedBox — the Windows simulation branch in

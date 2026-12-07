@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../theme/automotive_colors.dart';
@@ -165,13 +165,11 @@ class ProjectionScreen extends StatelessWidget {
                   id: 'btn_android_auto_wired',
                   icon: Icons.usb_rounded,
                   title: "Wired Android Auto",
-                  subtitle: projection.isUsbConnected ? "USB Cable" : "No USB Device",
+                  subtitle: projection.isUsbConnected ? "USB Phone Detected" : "Plug in USB & Launch",
                   accentColor: AutomotiveColors.androidAutoColor,
-                  badge: projection.isUsbConnected ? "PLUG & PLAY" : "NO USB",
-                  isDisabled: !projection.isUsbConnected,
-                  onTap: projection.isUsbConnected
-                      ? () => projection.switchMode(ProjectionMode.androidAuto)
-                      : null,
+                  badge: projection.isUsbConnected ? "PLUG & PLAY" : "USB CABLE",
+                  isDisabled: false,
+                  onTap: () => projection.switchMode(ProjectionMode.androidAuto),
                 ),
                 const SizedBox(width: 14),
                 _ConnectionOptionCard(

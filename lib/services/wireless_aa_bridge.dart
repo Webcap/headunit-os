@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../models/aa_protocol_types.dart';
 import '../models/projection_state.dart';
-import 'aa_usb_aoap_service.dart';
 import 'android_auto_engine.dart';
 
 /// Event emitted by WirelessAABridge as the connection lifecycle progresses.
@@ -51,6 +50,7 @@ class WirelessAABridge {
   }
 
   Process? _handoffProcess;
+  Process? _handoffLogProcess;
   StreamSubscription<AAEngineState>? _engineStateSub;
   bool _isRunning = false;
 
@@ -79,7 +79,7 @@ class WirelessAABridge {
   /// any other moment would permanently classify the head unit as
   /// headphones and never initiate the Android Auto handshake.
   Future<void> ensureHandoffDaemon() async {
-    if (Platform.isWindows || _handoffProcess != null) return;
+    if (Platform.isWindows || _handoffProcess != null || _handoffLogProcess != null) return;
     await _launchBtHandoffDaemon();
   }
 
@@ -105,6 +105,7 @@ class WirelessAABridge {
 
     if (!Platform.isWindows) {
       try {
+        await Process.run('sudo', ['/usr/bin/systemctl', 'stop', 'openauto.service']);
         await Process.run('sudo', ['nmcli', 'connection', 'down', _hotspotConnectionName]);
         await Process.run('bluetoothctl', ['discoverable', 'off']);
         await Process.run('bluetoothctl', ['pairable', 'off']);
@@ -126,32 +127,26 @@ class WirelessAABridge {
 
   Future<void> _runLinuxNative() async {
     try {
-      // Step 1: Wi-Fi hotspot
+      // Step 1: Wi-Fi hotspot (must be up before the phone connects so
+      // aa_wireless_handoff.py advertises 192.168.50.1, not a client LAN IP).
       _emit(AAConnectionStep.hotspotCreating, 'Creating Wi-Fi hotspot…');
       await _createHotspot();
 
-      // Step 2: Bind the native protocol socket up front, so the port is
-      // already listening by the time the phone is handed the credentials.
-      final bound = await AndroidAutoEngine().connectNativeSocket(port: _aaTcpPort);
-      if (!bound) {
-        throw Exception('Could not bind Android Auto TCP port $_aaTcpPort');
-      }
+      // NOTE: Do NOT bind TCP port 50001 inside Flutter (AndroidAutoEngine) on
+      // Linux — OpenAuto (autoapp / openauto.service) owns port 50001 and
+      // performs the real TLS + protobuf + H.264 Android Auto protocol.
+      // Binding 50001 here would either hijack the phone's connection or crash
+      // autoapp with "Address already in use".
 
-      // Opportunistic wired path: if a phone is already plugged in over USB,
-      // kick off the AOAP mode switch too.
-      await AaUsbAoapService().checkForAndroidDeviceAndInitiateAoap();
-
-      // Step 3: Bluetooth discoverable
+      // Step 2: Bluetooth discoverable
       _emit(AAConnectionStep.bluetoothDiscoverable,
           'Waiting for Bluetooth pairing…',
           data: {'btName': _bluetoothAlias});
       await _makeBluetoothDiscoverable();
 
-      // Step 4: The handoff daemon (normally already running since app
-      // startup) advertises the SDP profile and performs the credential
-      // handshake. Its stdout events drive the remaining wizard steps.
-      // Note: wireless AA has no user-visible app on the phone — pairing
-      // (or re-pairing) via Bluetooth is what triggers the phone to connect.
+      // Step 3: Ensure the handoff daemon is running (either via standalone
+      // aa-wireless-handoff.service or spawned directly) to advertise the SDP
+      // profile and perform the RFCOMM credential handshake.
       _emit(AAConnectionStep.waitingForPhone,
           'Pair your phone via Bluetooth: "$_bluetoothAlias" (re-pair if already paired)');
       await ensureHandoffDaemon();
@@ -178,6 +173,35 @@ class WirelessAABridge {
   }
 
   Future<void> _launchBtHandoffDaemon() async {
+    // Prefer the standalone aa-wireless-handoff.service when installed and
+    // active: running it outside headunit.service prevents systemd's
+    // Conflicts=headunit.service (on openauto.service) from killing the RFCOMM
+    // handoff daemon mid-handshake. We tail its journal for live EVENT: lines.
+    try {
+      final svc = await Process.run('systemctl', ['is-active', '--quiet', 'aa-wireless-handoff.service']);
+      if (svc.exitCode == 0) {
+        if (kDebugMode) {
+          print('[WirelessAABridge] Using active aa-wireless-handoff.service (tailing journal)');
+        }
+        _handoffLogProcess = await Process.start('journalctl', [
+          '-u', 'aa-wireless-handoff.service',
+          '-f', '-n', '0', '-o', 'cat',
+        ]);
+        _handoffLogProcess!.stdout.transform(const SystemEncoding().decoder).listen((chunk) {
+          for (final line in chunk.split('\n')) {
+            final trimmed = line.trim();
+            if (trimmed.isNotEmpty) _handleHandoffLine(trimmed);
+          }
+        });
+        _handoffLogProcess!.exitCode.then((_) {
+          _handoffLogProcess = null;
+        });
+        return;
+      }
+    } catch (_) {
+      // systemctl/journalctl unavailable — fall back to spawning script directly.
+    }
+
     final scriptPath = _resolveHandoffScriptPath();
     if (scriptPath == null) {
       _emit(AAConnectionStep.error,
@@ -186,9 +210,6 @@ class WirelessAABridge {
       return;
     }
 
-    // No --ip: the daemon detects the hotspot's real IP live from the
-    // wireless interface right before each handoff — nmcli's shared-mode
-    // address isn't reliably 10.42.0.1 on real hardware.
     _handoffProcess = await Process.start('python3', [
       scriptPath,
       '--ssid', _hotspotSsid,
@@ -226,20 +247,19 @@ class WirelessAABridge {
 
     if (event.startsWith('PHONE_CONNECTED')) {
       // The phone can initiate at any moment (e.g. right after pairing,
-      // with the wizard closed). Bring the hotspot and AA socket up before
-      // it acts on the credentials we're about to send it.
+      // with the wizard closed). Ensure the hotspot is up; OpenAuto (not
+      // Flutter) will bind TCP port 50001 once credentials are exchanged.
       _isRunning = true;
-      if (!AndroidAutoEngine().isListening) {
-        AndroidAutoEngine().connectNativeSocket(port: _aaTcpPort);
-      }
       _createHotspot().catchError((e) {
         if (kDebugMode) print('[WirelessAABridge] Auto hotspot-up failed: $e');
       });
       _emit(AAConnectionStep.tlsHandshake,
           'Phone connected — exchanging Wi-Fi credentials…');
-    } else if (event.startsWith('CREDENTIALS_SENT') || event.startsWith('HANDOFF_COMPLETE_RFCOMM_CLOSED')) {
+    } else if (event.startsWith('CREDENTIALS_SENT') ||
+        event.startsWith('OPENAUTO_PROJECTION_STARTED') ||
+        event.startsWith('HANDOFF_COMPLETE_RFCOMM_CLOSED')) {
       _emit(AAConnectionStep.channelDiscovery,
-          'Phone joining hotspot & opening projection stream…');
+          'Phone joining hotspot & launching OpenAuto projection…');
     } else if (event.startsWith('PHONE_DISCONNECTED')) {
       // BT link dropping is normal once projection is streaming over Wi-Fi;
       // only treat it as a setback if the TCP session isn't up yet.
@@ -260,7 +280,8 @@ class WirelessAABridge {
   }
 
   Future<void> _createHotspot() async {
-    // Check if the profile already exists; create it if not.
+    // Check if the profile already exists; create it preferring 5 GHz (channel 36)
+    // to avoid 2.4 GHz Bluetooth co-channel contention.
     final check = await Process.run('sudo', ['nmcli', 'connection', 'show', _hotspotConnectionName]);
     if (check.exitCode != 0) {
       final result = await Process.run('sudo', [
@@ -270,6 +291,8 @@ class WirelessAABridge {
         'con-name', _hotspotConnectionName,
         'ssid', _hotspotSsid,
         'mode', 'ap',
+        '802-11-wireless.band', 'a',
+        '802-11-wireless.channel', '36',
         'ipv4.addresses', '192.168.50.1/24',
         'ipv4.method', 'shared',
         'wifi-sec.key-mgmt', 'wpa-psk',
@@ -281,11 +304,25 @@ class WirelessAABridge {
       }
     }
 
-    await Process.run('sudo', ['nmcli', 'connection', 'modify', _hotspotConnectionName, 'ipv4.addresses', '192.168.50.1/24', 'autoconnect', 'no']);
+    await Process.run('sudo', [
+      'nmcli', 'connection', 'modify', _hotspotConnectionName,
+      'ipv4.addresses', '192.168.50.1/24',
+      'ipv4.method', 'shared',
+      'autoconnect', 'no',
+    ]);
 
-    final up = await Process.run('sudo', ['nmcli', 'connection', 'up', _hotspotConnectionName]);
+    var up = await Process.run('sudo', ['nmcli', 'connection', 'up', _hotspotConnectionName]);
     if (up.exitCode != 0) {
-      throw Exception('nmcli up failed: ${up.stderr}');
+      // Adapter may not support 5 GHz AP mode — fall back to auto-band.
+      await Process.run('sudo', [
+        'nmcli', 'connection', 'modify', _hotspotConnectionName,
+        '802-11-wireless.band', '',
+        '802-11-wireless.channel', '',
+      ]);
+      up = await Process.run('sudo', ['nmcli', 'connection', 'up', _hotspotConnectionName]);
+      if (up.exitCode != 0) {
+        throw Exception('nmcli up failed: ${up.stderr}');
+      }
     }
 
     if (kDebugMode) {
@@ -335,6 +372,8 @@ class WirelessAABridge {
   }
 
   void dispose() {
+    _handoffLogProcess?.kill();
+    _handoffLogProcess = null;
     _engineStateSub?.cancel();
     _engineStateSub = null;
     _eventController.close();

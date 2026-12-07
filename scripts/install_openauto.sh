@@ -63,6 +63,7 @@ sudo apt-get install -y --no-install-recommends \
   gstreamer1.0-libav \
   libbluetooth-dev bluez rfkill \
   network-manager \
+  python3-dbus python3-gi \
   librtaudio-dev \
   qtbase5-dev qtmultimedia5-dev \
   qtconnectivity5-dev \
@@ -477,24 +478,49 @@ success "Reference copy written to $CONFIG_DIR/openauto_properties.cfg (informat
 
 # ── 5. Wi-Fi hotspot profile (nmcli) ─────────────────────────────────────────
 info "Step 5/6 — Creating Wi-Fi hotspot profile (nmcli)..."
-nmcli connection delete "$HOTSPOT_CONN_NAME" 2>/dev/null || true
-nmcli connection add \
+sudo nmcli connection delete "$HOTSPOT_CONN_NAME" 2>/dev/null || true
+sudo nmcli connection add \
   type wifi \
   con-name "$HOTSPOT_CONN_NAME" \
   ssid "$HOTSPOT_SSID" \
   mode ap \
+  802-11-wireless.band a \
+  802-11-wireless.channel 36 \
+  ipv4.addresses "192.168.50.1/24" \
   ipv4.method shared \
   wifi-sec.key-mgmt wpa-psk \
   wifi-sec.psk "$HOTSPOT_PASS" \
   autoconnect no
-success "Hotspot profile created: SSID='$HOTSPOT_SSID' password='$HOTSPOT_PASS'"
+# Test bringing up 5 GHz AP; if the Wi-Fi adapter doesn't support 5 GHz AP mode,
+# clear band/channel so it falls back cleanly to auto-band.
+if ! sudo nmcli connection up "$HOTSPOT_CONN_NAME" 2>/dev/null; then
+  warn "5 GHz AP channel 36 unavailable on this adapter — falling back to auto-band AP."
+  sudo nmcli connection modify "$HOTSPOT_CONN_NAME" 802-11-wireless.band "" 802-11-wireless.channel ""
+fi
+sudo nmcli connection down "$HOTSPOT_CONN_NAME" 2>/dev/null || true
+success "Hotspot profile created: SSID='$HOTSPOT_SSID' password='$HOTSPOT_PASS' IP='192.168.50.1'"
+
+# Install wireless handoff script to /usr/local/bin
+if [[ -f "$SCRIPT_DIR/aa_wireless_handoff.py" ]]; then
+  sudo install -m 755 "$SCRIPT_DIR/aa_wireless_handoff.py" /usr/local/bin/aa_wireless_handoff.py
+  success "Installed /usr/local/bin/aa_wireless_handoff.py"
+fi
 
 # ── 6. Bluetooth setup ────────────────────────────────────────────────────────
 info "Step 6/6 — Configuring Bluetooth..."
+# Set Automotive Car Audio class (0x200408) so Android phones recognize this as a
+# car head unit rather than generic headphones.
+if ! grep -q "Class = 0x200408" /etc/bluetooth/main.conf 2>/dev/null; then
+  sudo sed -i 's/^#*Class = .*/Class = 0x200408/' /etc/bluetooth/main.conf 2>/dev/null || true
+  if ! grep -q "Class = 0x200408" /etc/bluetooth/main.conf 2>/dev/null; then
+    printf '\n[General]\nClass = 0x200408\n' | sudo tee -a /etc/bluetooth/main.conf > /dev/null
+  fi
+fi
 sudo systemctl enable bluetooth
-sudo systemctl start bluetooth
+sudo systemctl restart bluetooth
+sleep 1
 bluetoothctl system-alias "$BT_ALIAS" 2>/dev/null || warn "Could not set BT alias (device may not be present)"
-success "Bluetooth configured as: $BT_ALIAS"
+success "Bluetooth configured as: $BT_ALIAS (Class 0x200408)"
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""

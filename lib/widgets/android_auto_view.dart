@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../models/aa_protocol_types.dart';
 import '../services/android_auto_engine.dart';
 

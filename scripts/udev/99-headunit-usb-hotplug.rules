@@ -1,10 +1,17 @@
-# HeadUnit OS — USB hotplug notifier
+# HeadUnit OS — USB hotplug notifier & non-root libusb/AOAP permissions
 # Installed by scripts/install_usb_hotplug.sh to /etc/udev/rules.d/
 #
-# Fires on every USB device add/remove so the HeadUnit OS app can react
-# immediately (e.g. jump to the Android Auto connecting screen) instead of
-# waiting for the user to tap a button. Actual AOAP negotiation still
-# happens inside the aasdk/openauto process (scripts/install_openauto.sh) —
-# this rule only drives the UI transition.
+# 1. Grant non-root users in the `plugdev` group (openauto.service runs as the
+#    kiosk user, not root) read/write access to USB devices and specifically to
+#    Android Open Accessory Protocol (AOAP) mode devices (18d1:2d00, 18d1:2d01),
+#    otherwise libusb_open() fails with LIBUSB_ERROR_ACCESS.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00", MODE="0666"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d01", MODE="0666"
+
+# 2. Fire on every USB device add/remove so the HeadUnit OS app can react
+#    immediately (e.g. jump to the Android Auto connecting screen) instead of
+#    waiting for the user to tap a button. Actual AOAP negotiation happens
+#    inside the aasdk/openauto process (scripts/install_openauto.sh).
 SUBSYSTEM=="usb", ACTION=="add", ENV{DEVTYPE}=="usb_device", RUN+="/usr/local/bin/headunit-usb-notify.sh add %k"
 SUBSYSTEM=="usb", ACTION=="remove", ENV{DEVTYPE}=="usb_device", RUN+="/usr/local/bin/headunit-usb-notify.sh remove %k"
