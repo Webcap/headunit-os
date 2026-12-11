@@ -80,7 +80,9 @@ All pin numbers below are extracted directly from `docs/datasheets/SOM-MOD_Radxa
 ### 2.2 Display, Touch & Auto-Brightness (Connector 2 `J68`, Connector 1 `J69`, Connector 3 `J1`)
 
 > [!NOTE]
-> **MIPI-DSI Channel Selection:** `MIPI_DSI_TX1` places **all 4 data lanes + clock contiguously on Connector 2 (`J68`)**, yielding the cleanest, shortest parallel 100 Ω differential routing. *(If the selected Linux BSP overlay defaults strictly to `MIPI_DSI_TX0`, note that `TX0` spans Conn 2 pins 157–171 for D0/D1/CLK and Conn 3 pins 3–11 for D2/D3 — verify target kernel DTB before routing `J2`.)*
+> **MIPI-DSI Channel Selection (verified 2026-12-10):** `MIPI_DSI_TX1` places **all 4 data lanes + clock contiguously on Connector 2 (`J68`)**, yielding the cleanest, shortest parallel 100 Ω differential routing. Radxa's own CM3 IO board 10" panel overlays (`radxa-cm3-io-radxa-display-10fhd.dts`, `radxa-cm3-io-radxa-10p1inch-display.dts` in `radxa-pkg/radxa-overlays`) also drive **`dsi1`**, so TX1 is the supported path. TX1 is also not shared with LVDS (TX0 is).
+>
+> **Control GPIOs differ from Radxa's overlay.** That overlay uses `PWM2` for backlight, `GPIO3_D7` backlight enable, `GPIO0_D6` panel power, `GPIO4_A1` touch power, `GPIO4_A0` panel reset, `I2C2_M1` for touch, and `GPIO0_B3`/`GPIO0_B4` for touch INT/RST. The pins in the table below are a different set. Either works, because Portal will ship its own overlay, but this board must have one. **The table also has no panel reset line — add one once the panel datasheet confirms the panel needs it.**
 
 | Connector | Pin(s) | CM3 Signal Name | Carrier Net | Target | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -91,7 +93,7 @@ All pin numbers below are extracted directly from `docs/datasheets/SOM-MOD_Radxa
 | Conn 2 (`J68`) | 194 / 196 | `MIPI_DSI_TX1_D3N` / `D3P` | `DSI_D3_N` / `P` | `J2` FPC | 100 Ω diff pair |
 | Conn 1 (`J69`) | 56 / 58 | `I2C2_SCL_M0` / `SDA_M0` | `I2C2_SCL` / `SDA` | `J2` Touch + `U9` ALS + `U14` RTC | Shared I2C2 bus (4.7 kΩ pull-ups to `+3V3_IO`); `VEML7700` = `0x10`, `PCF8563` = `0x51`, GT911 = `0x5D`/`0x14` |
 | Conn 1 (`J69`) | 46 | `PWM4` (`GPIO0_C3`) | `BL_PWM` | `U6` (`TPS61165` CTRL) | Hardware PWM backlight dimming (`10 kΩ` pull-down so backlight stays off during boot) |
-| Conn 3 (`J1`) | 4 | `GPIO3_A1` (`LCD1_PWREN_H`) | `LCD_PWR_EN` | Panel VDD load switch / EN | Matches Radxa CM3 IO Board default DTB |
+| Conn 3 (`J1`) | 4 | `GPIO3_A1` (`LCD1_PWREN_H`) | `LCD_PWR_EN` | Panel VDD load switch / EN | Portal overlay assignment (Radxa's 10" overlay uses `GPIO0_D6` instead) |
 | Conn 3 (`J1`) | 6 | `GPIO3_B4` (`TP_RST_L`) | `TOUCH_RST` | `J2` Touch RST | `R7` 10 kΩ pull-up to `+3V3_IO` |
 | Conn 3 (`J1`) | 8 | `GPIO3_C1` (`TP_INT_L`) | `TOUCH_INT` | `J2` Touch INT | Capacitive touch interrupt |
 
@@ -133,7 +135,7 @@ All pin numbers below are extracted directly from `docs/datasheets/SOM-MOD_Radxa
 
 2. **Main 5.0V / 3A Buck (`U1` TI `TPS54302` — per `U1_TI_TPS54302_28V_3A_Buck.pdf` Fig. 7-1):**
    - Input range: **4.5V – 28V** (handles 9V PD nominal, 5V bench/fallback, and 20V PD fault without damage!).
-   - **`L1` Inductor Update:** Per TI Fig. 7-1 (400 kHz switching), use **`10 µH`, $I_{\text{sat}} > 4.5\text{ A}$** shielded SMD (e.g. Bourns `SRP5030T-100M` or `SRP4020TA-100M` — update BOM line `L1` from 4.7 µH to 10 µH!).
+   - **`L1` Inductor (locked):** Bourns **`SRP7028A-100M`** — `10 µH`, 3.5 A Irms, 6 A Isat, 7.3×6.6×2.8 mm shielded SMD. Per TI §7.2.3.5.1 (5.08 V out, 400 kHz): ripple ≈ 0.55 A and peak ≈ 3.28 A at 9 V in, peak ≈ 3.47 A at a 20 V PD fault, RMS ≈ 3.0 A. The 6 A Isat also covers the `TPS54302` high-side current limit (4–6 A, 5 A typ) during a short. *(The earlier picks are too small: `SRP4020TA-100M` is 1.8 A Irms / 2.3 A Isat; `SRP5030T-100M` is 2.75 A / 3.5 A and being discontinued.)*
    - **Feedback Divider ($V_{\text{ref}} = 0.596\text{ V}$):** `R_top = 100 kΩ` 1%, `R_bot = 13.3 kΩ` 1% → $V_{\text{out}} = 5.08\text{ V}$ (slight headroom compensates trace/connector IR drop), `C_ff = 75 pF` (or 68 pF) across `R_top`, `C_boot = 0.1 µF` (`BOOT` Pin 6 to `SW` Pin 2).
    - **Bulk Caps:** `10 µF/35V` + `0.1 µF` on `VIN`; `2× 22 µF/10V` MLCC on `+5V_SYS`. Leave `EN` (Pin 5) floating (internal pull-up) for auto-start.
 
@@ -205,7 +207,7 @@ Target stackup: **JLCPCB `JLC04161H-3313`** (1.6 mm FR4, 1 oz outer / 0.5 oz inn
 ### Gate Checks Before Freezing KiCad Layout
 1. **Lock `PANEL1` & `J2` Pinout:** Receive Phase 1 Shenzhen OEM 10.1" 800-nit panel datasheet (confirm 4-lane DSI pin order, backlight voltage/current for `U6`, and touch I2C controller).
 2. **Lock `T1-T2` Isolation Transformer Footprint:** Choose between sourcing a true 20 Hz–20 kHz SMD transformer, keeping THT Triad `TY-250P` (20 Hz–20 kHz), or moving isolation to an external inline cable.
-3. **Confirm `L1` 10 µH Update in BOM:** Bump `L1` from 4.7 µH to **10 µH** per `TPS54302` datasheet Fig. 7-1. *(USB hardening — `D3`–`D5` ESD arrays + `U15`/`U16` `SY6280` current-limit switches, +$0.50 — was approved and locked in Rev C.2.)*
+3. ~~**Confirm `L1` 10 µH Update in BOM**~~ **Closed (C.4):** `L1` = Bourns `SRP7028A-100M` (10 µH, 6 A Isat) in the BOM; still re-quote its price and add its datasheet. *(USB hardening — `D3`–`D5` ESD arrays + `U15`/`U16` `SY6280` current-limit switches, +$0.50 — was approved and locked in Rev C.2.)*
 
 ### KiCad 10 Execution Sequence (`hardware/pcb_revC/`)
 1. **Create KiCad 10 Project (`portal_carrier_revC.kicad_pro`)** with 5 hierarchical schematic sheets matching Section 3.
@@ -225,3 +227,4 @@ Target stackup: **JLCPCB `JLC04161H-3313`** (1.6 mm FR4, 1 oz outer / 0.5 oz inn
 | C.1 | 2026-12-09 | Locked **Option 1 Full-Screen PCB envelope (`218.0 × 138.0 mm`, 6× M2.5 standoffs)** and edge connector zones; updated Rev C BOM target to $126.53/unit (-58.5% vs. Rev B). | HeadUnit OS Engineering |
 | C.2 | 2026-12-09 | Added locked `U14` `PCF8563T` I2C RTC + supercap (`+$0.60`) and `D3-D5` USB ESD + `U15-U16` `SY6280` 5V current-limit switches (`+$0.50`); updated Rev C BOM to $127.63/unit (-58.1% vs. Rev B). | HeadUnit OS Engineering |
 | C.3 | 2026-12-10 | Corrected Section 1 savings to -$176.94 (-58.1%) to match C.2 BOM; re-designated new Rev C parts to avoid reusing retired Rev B designators (RTC `U11`→`U14`, USB switches `U12-U13`→`U15-U16`, RTC crystal `Y1`→`Y3`; C.2 entry updated to match); marked USB hardening gate as closed; clarified 5 EVT units / 6 stages. | HeadUnit OS Engineering |
+| C.4 | 2026-12-10 | Locked `L1` = Bourns `SRP7028A-100M` (10 µH, 3.5 A Irms, 6 A Isat) after sizing against TPS54302 §7.2.3.5.1, since the earlier `SRP4020TA-100M`/`SRP5030T-100M` picks are under-rated for 3 A; confirmed `MIPI_DSI_TX1` against Radxa's CM3 IO 10" overlays and noted that the control GPIOs differ from that overlay (custom Portal overlay required) and that no panel reset line is assigned yet; closed gate check 3. | HeadUnit OS Engineering |
